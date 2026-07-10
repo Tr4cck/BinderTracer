@@ -468,7 +468,7 @@ open class AppClassLoaderRegistry @Inject constructor(
             val appUid = context.applicationInfo.uid
             val cmd = "cp '$basePath' '${dest.absolutePath}' && " +
                     "chown $appUid:$appUid '${dest.absolutePath}' && " +
-                    "chmod 644 '${dest.absolutePath}'"
+                    "chmod 444 '${dest.absolutePath}'"
             val result = rootManager.executeRootCommand(cmd)
             if (!result.isSuccess || !dest.exists() || dest.length() == 0L) {
                 CLogUtils.e(

@@ -376,6 +376,16 @@ int kprobe_binder_transaction(struct pt_regs *ctx) {
     } data;
     bpf_probe_read(&data, sizeof(data), &(tr->data));
 
+	// [DIAG] rate-limited log of data.ptr.buffer value (first 5 events)
+	{
+		static __u32 diag_buf_counter = 0;
+		__u32 n = __sync_fetch_and_add(&diag_buf_counter, 1);
+		if (n < 5) {
+			bpf_printk("BTRACE_DIAG data.ptr.buffer=0x%llx data_size=%llu code=%u",
+				data.ptr.buffer, data_size, code);
+		}
+	}
+
     u32 total_chunks = (data_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
 
     if (total_chunks > MAX_CHUNKS) {
@@ -470,7 +480,19 @@ int kprobe_binder_transaction(struct pt_regs *ctx) {
 
         u64 chunk_size = ((i + 1) * CHUNK_SIZE > data_size) ? (data_size - i * CHUNK_SIZE) : CHUNK_SIZE;
 		unsigned probe_read_size = chunk_size < sizeof(binder_transaction_event->chunk_data) ? chunk_size : sizeof(binder_transaction_event->chunk_data);
-        bpf_probe_read_user(binder_transaction_event->chunk_data, probe_read_size, (void *)((data.ptr.buffer + i * CHUNK_SIZE) & 0x00FFFFFFFFFFFFFFULL));
+
+	long diag_ret = bpf_probe_read_user(binder_transaction_event->chunk_data, probe_read_size, (void *)((data.ptr.buffer + i * CHUNK_SIZE) & 0x00FFFFFFFFFFFFFFULL));
+	
+	// [DIAG] rate-limited log of bpf_probe_read_user failure (first 5)
+	if (diag_ret < 0) {
+		static __u32 diag_read_fail_counter = 0;
+		__u32 n2 = __sync_fetch_and_add(&diag_read_fail_counter, 1);
+		if (n2 < 5) {
+			bpf_printk("BTRACE_DIAG bpf_probe_read_user FAILED ret=%d addr=0x%llx size=%u chunk=%d",
+				(int)diag_ret, (data.ptr.buffer + i * CHUNK_SIZE) & 0x00FFFFFFFFFFFFFFULL, probe_read_size, i);
+		}
+	}
+
 
         bpf_ringbuf_submit(binder_transaction_event, 0);
     }

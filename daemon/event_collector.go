@@ -327,6 +327,9 @@ func (c *EventCollector) Start() error {
 		return nil   // 不返回 error,让上层继续启 socket server
 	}
 
+		// [DIAG] BPF objects loaded successfully
+		c.logger.Printf("[DIAG] bpf_objects_loaded programs=KprobeBinderTransaction,KprobeBinderTransactionCookie,RawTpBinderTransaction")
+
 	// 若 BPF 加载已 fallback,跳过后续 attach
 	if c.objs == nil {
 		return nil
@@ -366,6 +369,8 @@ func (c *EventCollector) Start() error {
 	}
 	c.kpCookie = kpCookie
 
+	c.logger.Printf("[DIAG] bpf_program_attached program=cookie_kprobe(KprobeBinderTransactionCookie)")
+
 	// 主 entry kprobe(等价 P4-B-1 baseline):**最后** attach 让它在 LIFO 链表头部,
 	// 先于 cookie kprobe 触发,先写 tid_to_txid_map[tid]=transaction_id,cookie program
 	// 紧随其后 lookup 拿到精确关联键。
@@ -375,6 +380,8 @@ func (c *EventCollector) Start() error {
 		c.objs.Close()
 		return err
 	}
+
+	c.logger.Printf("[DIAG] bpf_program_attached program=main_kprobe(KprobeBinderTransaction)")
 	c.kp = kp
 
 	// 挂载 raw_tracepoint(P4-B-2+3 一站式 sideband 探针,spec § 5.6.2)
@@ -387,8 +394,11 @@ func (c *EventCollector) Start() error {
 		c.kp.Close()
 		c.objs.Close()
 		return err
+
 	}
 	c.rawTp = rawTp
+
+	c.logger.Printf("[DIAG] bpf_program_attached program=raw_tp(RawTpBinderTransaction)")
 
 	// 打开ringbuf reader
 	rd, err := ringbuf.NewReader(c.objs.TraceEventMap)
@@ -768,6 +778,11 @@ func (c *EventCollector) handleEvent(event *bpfBinderTraceEvent) {
 		}
 		c.transactionBuffers[transactionId] = buf
 
+		// [DIAG] cookie chain diagnostics
+		isOnewayDiag := (event.Flags & txFlagOneWay) != 0
+		c.logger.Printf("[DIAG] main_event_new tid=%d cookie=%d isReply=%d isOneway=%v dataSize=%d chunks=%d pid=%d uid=%d code=%d",
+			transactionId, event.Cookie, event.IsReply, isOnewayDiag, event.DataSize, totalChunks, event.Pid, event.Uid, event.Code)
+
 		// spec daemon-bpf-load-known-issue 通用方案:
 		// 主 program 不再写 cookie 字段(event.Cookie == 0),cookie 由旁路 cookie kprobe
 		// 通过 EVT_KIND_COOKIE sideband 上送。如果 cookie sideband 已先到、暂存在
@@ -824,6 +839,14 @@ func (c *EventCollector) handleEvent(event *bpfBinderTraceEvent) {
 		}
 
 		parcelData := completeData[:meta.dataSize]
+
+		// [DIAG] parcel data first 32 bytes
+		preview := parcelData
+		if len(preview) > 32 {
+			preview = preview[:32]
+		}
+		c.logger.Printf("[DIAG] parcel_complete tid=%d dataSize=%d first32=%x",
+			transactionId, meta.dataSize, preview)
 
 		mainEvent := &BinderEventPayload{
 			Timestamp:  nowNs,
@@ -896,6 +919,8 @@ func (c *EventCollector) routeMainEvent(ev *BinderEventPayload, cookie uint64, t
 		pe := &pendingMainEntry{enqueuedNs: nowNs, event: ev}
 		pe.listElem = c.pendingMainTxidLRU.PushFront(transactionId)
 		c.pendingMainByTxid[transactionId] = pe
+		c.logger.Printf("[DIAG] route_cookie_zero_sync_pending tid=%d pid=%d uid=%d code=%d",
+			transactionId, ev.Pid, ev.Uid, ev.Code)
 		toEmit = append(toEmit, c.evictLRUIfFullCollect(c.pendingMainTxidLRU,
 			pendingMainCapacity, c.evictPendingMainTxidBackCollect)...)
 		c.stateMu.Unlock()
@@ -998,6 +1023,8 @@ func (c *EventCollector) handleSideband(sb *bpfBinderSidebandEvent) {
 		c.applySideband(pm.event, sb.KernelDebugId, sb.ToPid, sb.ToUid, sb.ToUidUnsupported)
 		c.pendingMainLRU.Remove(pm.listElem)
 		delete(c.pendingMain, cookie)
+		c.logger.Printf("[DIAG] sideband_matched_pendingMain cookie=%d debugId=%d toPid=%d toUid=%d",
+			cookie, sb.KernelDebugId, sb.ToPid, sb.ToUid)
 		toEmit = pm.event
 	case c.pendingOneway[cookie] != nil:
 		// lookup 2: pendingOneway —— 重复 sideband(BPF 重发 bug)。
@@ -1072,6 +1099,7 @@ func (c *EventCollector) handleCookieSideband(cs *bpfBinderCookieSideband) {
 	// 携带的 cookie 是同一个值,转挂后自然对得上。
 	c.stateMu.Lock()
 	if pe, ok := c.pendingMainByTxid[transactionId]; ok {
+		c.logger.Printf("[DIAG] cookie_sideband_activated_pendingMainByTxid txid=%d cookie=%d", transactionId, cookie)
 		c.pendingMainTxidLRU.Remove(pe.listElem)
 		delete(c.pendingMainByTxid, transactionId)
 		var toEmit []*BinderEventPayload
@@ -1223,6 +1251,11 @@ func (c *EventCollector) runSweep(now time.Time) {
 			c.recentOnewayLRU.Remove(re.listElem)
 			delete(c.recentOneway, cookie)
 		}
+	}
+
+	if len(toEmit) > 0 {
+		c.logger.Printf("[DIAG] sweep_ttl_evict emitted=%d pendingMain=%d pendingMainByTxid=%d pendingOneway=%d recentOneway=%d",
+			len(toEmit), len(c.pendingMain), len(c.pendingMainByTxid), len(c.pendingOneway), len(c.recentOneway))
 	}
 	c.stateMu.Unlock()
 
